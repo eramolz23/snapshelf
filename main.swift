@@ -47,6 +47,17 @@ private func fileRevision(_ url: URL) -> String? {
     return "\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
 }
 
+// The pixels' identity only: opening, tagging or indexing a file changes its ctime but not
+// this, so an open editor is not warned about edits that never happened.
+private func contentRevision(_ url: URL) -> String? {
+    var info = stat()
+    guard stat(url.path, &info) == 0 else { return nil }
+    return "\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+}
+
+// The capture was changed by another app while its editor was open.
+struct SaveConflict: Error {}
+
 final class CaptureClipboard {
     private let pasteboard: NSPasteboard
     private var owner: URL?
@@ -56,12 +67,22 @@ final class CaptureClipboard {
     init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
 
     func copy(_ url: URL) {
-        guard let image = NSImage(contentsOf: url) else { return }
+        guard let image = Self.imageWriter(for: url) else { return }
         pasteboard.clearContents()
         if pasteboard.writeObjects([image, url as NSURL]) {
             owner = url
             changeCount = pasteboard.changeCount
         } else { owner = nil }
+    }
+
+    // The file's own PNG bytes: an NSImage writer decodes the capture and pushes it as an
+    // uncompressed TIFF (58MB for a 5K shot). macOS still offers TIFF to apps that ask.
+    private static func imageWriter(for url: URL) -> NSPasteboardWriting? {
+        guard let data = try? Data(contentsOf: url),
+              data.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { return NSImage(contentsOf: url) }
+        let item = NSPasteboardItem()
+        item.setData(data, forType: .png)
+        return item
     }
 
     func refreshAfterSave(_ url: URL) {
@@ -87,6 +108,14 @@ private enum CaptureFiles {
 
     static func succeeded(at url: URL, status: Int32, reason: Process.TerminationReason) -> Bool {
         status == 0 && reason == .exit && NSImage(contentsOf: url) != nil
+    }
+
+    // Asks the disk, not the URL: a listed URL caches its date, so a file replaced after the
+    // listing still looked old and was deleted. Regular files only, never a folder.
+    static func isStale(_ url: URL, cutoff: Date) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        return TimeInterval(info.st_mtimespec.tv_sec) < cutoff.timeIntervalSince1970
     }
 
     static func save(_ data: Data, to url: URL) throws {
@@ -140,9 +169,10 @@ final class CaptureIndex {
         self.indexURL = directory.appendingPathComponent(".ocr-index.json")
         self.recognize = recognize
         if let data = try? Data(contentsOf: indexURL),
-           let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == 2 {
+           let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == 3 {
             entries = cache.entries
         }
+        // Version 3 keeps line breaks, so Copy Text can reuse the entry.
         // Legacy filename-only caches cannot prove which pixels their text came from.
         // Rewrite immediately so previously removed secrets do not survive migration.
         do { try prune(); try save() }
@@ -237,7 +267,7 @@ final class CaptureIndex {
 
     private func save() throws {
         do {
-            let data = try JSONEncoder().encode(Cache(version: 2, entries: entries))
+            let data = try JSONEncoder().encode(Cache(version: 3, entries: entries))
             try data.write(to: indexURL, options: .atomic)
             // OCR text is private: owner-only, best-effort (never fails the save).
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: indexURL.path)
@@ -590,7 +620,7 @@ final class EditorCanvas: NSView {
             }
         case .blur:
             if let s = dragStart {
-                let r = rect(from: s, to: p)
+                let r = rect(from: s, to: p).intersection(NSRect(origin: .zero, size: image.size))
                 if r.width * viewScale > 6, r.height * viewScale > 6, let tile = pixelTile(for: r) {
                     addMark(.blur(r, tile))
                 }
@@ -668,27 +698,17 @@ final class EditorCanvas: NSView {
     private func pixelTile(for r: NSRect) -> NSImage? {
         // Sample visible edits as well as the original image. Sampling the original
         // could bring a secret back when Blur is applied over an existing redaction.
-        guard let cg = renderBitmap()?.cgImage else { return nil }
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         let s = CGFloat(cg.width) / max(image.size.width, 1)
-        let px = CGRect(x: r.minX * s, y: (image.size.height - r.maxY) * s,
-                        width: r.width * s, height: r.height * s).integral
-        guard px.width > 1, px.height > 1, let crop = cg.cropping(to: px) else { return nil }
+        let px = CGRect(x: r.minX * s, y: r.minY * s, width: r.width * s, height: r.height * s).integral
+            .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        guard px.width > 1, px.height > 1, let region = render(cg, pixels: px) else { return nil }
         let w = max(Int(r.width / 12), 2)
         let h = max(Int(CGFloat(w) * r.height / max(r.width, 1)), 2)
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep)
-        else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        NSImage(cgImage: crop, size: NSSize(width: w, height: h))
-            .draw(in: NSRect(x: 0, y: 0, width: w, height: h))
-        ctx.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        let tiny = NSImage(size: NSSize(width: w, height: h))
-        tiny.addRepresentation(rep)
-        return tiny
+        guard let ctx = Self.bitmapContext(width: w, height: h, like: cg) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(region, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage().map { NSImage(cgImage: $0, size: NSSize(width: w, height: h)) }
     }
 
     // Render image + annotations at full pixel resolution.
@@ -696,21 +716,34 @@ final class EditorCanvas: NSView {
 
     func renderBitmap() -> NSBitmapImageRep? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: cg.width, pixelsHigh: cg.height,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep)
-        else { return nil }
-        rep.size = image.size
+              let out = render(cg, pixels: CGRect(x: 0, y: 0, width: cg.width, height: cg.height)) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: out)
+        rep.size = image.size   // keeps the Retina resolution in the PNG
+        return rep
+    }
+
+    // Same colour space as the capture: a generic RGB bitmap dulled Display P3 reds and greens.
+    private static func bitmapContext(width: Int, height: Int, like cg: CGImage) -> CGContext? {
+        func make(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        if let space = cg.colorSpace, space.model == .rgb, let ctx = make(space) { return ctx }
+        return CGColorSpace(name: CGColorSpace.sRGB).flatMap(make)
+    }
+
+    // Image + annotations inside `pixels` (bottom-left origin).
+    private func render(_ cg: CGImage, pixels: CGRect) -> CGImage? {
+        guard let ctx = Self.bitmapContext(width: Int(pixels.width), height: Int(pixels.height), like: cg) else { return nil }
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        ctx.cgContext.scaleBy(x: CGFloat(cg.width) / max(image.size.width, 1),
-                              y: CGFloat(cg.height) / max(image.size.height, 1))
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        ctx.translateBy(x: -pixels.minX, y: -pixels.minY)
+        ctx.scaleBy(x: CGFloat(cg.width) / max(image.size.width, 1),
+                    y: CGFloat(cg.height) / max(image.size.height, 1))
         image.draw(in: NSRect(origin: .zero, size: image.size))
         for m in marks { m.a.draw(lineWidth: m.width) }
-        ctx.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        return rep
+        return ctx.makeImage()
     }
 }
 
@@ -726,8 +759,16 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let onSave: (Data) throws -> Void
     private var activeField: NSTextField?
     private var pendingTextPoint = NSPoint.zero
+    // The highlighter keeps its own colour, so going back to the pen is not suddenly yellow.
+    private var inkColor = NSColor.systemRed
+    private var highlightColor = NSColor.systemYellow
     var onClosed: (() -> Void)?
     var onSaveError: ((Error) -> Void)?
+    // Another app changed the file since this editor opened. nil shows the sheet.
+    enum ConflictChoice { case saveCopy, replace, keepEditing }
+    var resolveConflict: ((@escaping (ConflictChoice) -> Void) -> Void)?
+    var onSaveCopy: ((Data) throws -> Void)?
+    var onReplace: ((Data) throws -> Void)?
     // Asked before closing with unsaved edits; call the handler with true to discard.
     // nil shows the "Discard changes?" sheet. Tests inject the answer, like onSaveError.
     var confirmDiscard: ((@escaping (Bool) -> Void) -> Void)?
@@ -852,10 +893,41 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         commitActiveField()
         // Nothing changed: close without re-encoding or rewriting the file.
         guard canvas.hasEdits else { window.close(); return }
+        save(with: onSave)
+    }
+
+    private func askAboutConflict() {
+        let decide: (ConflictChoice) -> Void = { [weak self] choice in
+            guard let self else { return }
+            switch choice {
+            case .saveCopy: if let onSaveCopy = self.onSaveCopy { self.save(with: onSaveCopy) }
+            case .replace: if let onReplace = self.onReplace { self.save(with: onReplace) }
+            case .keepEditing: break
+            }
+        }
+        if let resolveConflict { resolveConflict(decide); return }
+        let alert = NSAlert()
+        alert.messageText = "This screenshot was changed in another app"
+        alert.informativeText = "Saving here would replace that newer version."
+        alert.addButton(withTitle: "Save as New Capture")
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Keep Editing").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { answer in
+            // After the sheet is gone, so a failed save can present its own.
+            DispatchQueue.main.async {
+                decide(answer == .alertFirstButtonReturn ? .saveCopy
+                       : answer == .alertSecondButtonReturn ? .replace : .keepEditing)
+            }
+        }
+    }
+
+    private func save(with write: (Data) throws -> Void) {
         do {
             guard let data = canvas.renderPNG() else { throw CocoaError(.fileWriteUnknown) }
-            try onSave(data)
+            try write(data)
             window.close()
+        } catch is SaveConflict {
+            askAboutConflict()
         } catch {
             if let onSaveError { onSaveError(error); return }
             let alert = NSAlert()
@@ -868,10 +940,8 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func toolChanged() {
         commitActiveField()
         canvas.tool = Tool(rawValue: toolPicker.selectedSegment) ?? .pen
-        if canvas.tool == .highlight {   // highlighters are yellow until told otherwise
-            colorWell.color = .systemYellow
-            canvas.color = .systemYellow
-        }
+        canvas.color = canvas.tool == .highlight ? highlightColor : inkColor
+        colorWell.color = canvas.color
         window.makeFirstResponder(canvas)
     }
 
@@ -879,7 +949,11 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         canvas.widthScale = [0.6, 1, 2][max(widthPicker.selectedSegment, 0)]
     }
 
-    @objc private func colorChanged() { canvas.color = colorWell.color }
+    @objc private func colorChanged() {
+        canvas.color = colorWell.color
+        activeField?.textColor = canvas.color
+        if canvas.tool == .highlight { highlightColor = canvas.color } else { inkColor = canvas.color }
+    }
 
     // MARK: Text tool — overlay field, committed into an annotation
 
@@ -1103,6 +1177,8 @@ final class ShelfItem: NSObject {
     var onSaved: ((URL) -> Void)?   // editor wrote a new version of the file
     var onEdit: ((URL, Tool) -> Void)?
     var onLayoutChanged: (() -> Void)?
+    var indexedText: ((URL) -> String?)?   // text already read for search, if current
+    var isOverflow = false   // no room on the shelf; the next capture closes it
     // Hidden while its editor is open — no mouseExited arrives, so drop the hover state here
     // or the controls would still be up when the thumbnail returns.
     var isEditing = false { didSet { if isEditing { setHover(false) } } }
@@ -1124,9 +1200,14 @@ final class ShelfItem: NSObject {
     private var visibleFrame: NSRect
     // Share Link is two-step: the first click arms, a second click within linkArmSeconds uploads.
     static let armedLinkSymbol = "arrow.up.circle.fill"
+    static let uncopiedLinkSymbol = "doc.on.clipboard"
     static var linkArmSeconds: TimeInterval = 4
     // Bumped on every link-button state change, so a stale delayed reset never reverts a newer state.
     private var linkGeneration = 0
+    private var uploadTask: URLSessionTask?
+    private var uploadRevision: String?
+    private var uncopiedLink: String?   // uploaded, but the clipboard had moved on
+    var isSharing: Bool { uploadTask != nil || uncopiedLink != nil }
     lazy var uploadLink: () -> Void = { [weak self] in self?.shareLink() }
 
     static func thumbSize(for imageSize: NSSize, maximum: NSSize = NSSize(width: maxThumbWidth, height: maxThumbHeight)) -> NSSize {
@@ -1158,17 +1239,24 @@ final class ShelfItem: NSObject {
     // Retina-sharp at thumb size, nothing bigger. Falls back to the full image only if
     // ImageIO can't read the file (then it's the old behavior, not a blank thumb).
     private static func preview(for url: URL, imageSize: NSSize, fallback: NSImage) -> NSImage {
-        let size = thumbSize(for: imageSize)
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
-        return downsampledImage(at: url, maxPixel: max(size.width, size.height) * scale) ?? fallback
+        preparePreview(for: url, imageSize: imageSize, scale: previewScale) ?? fallback
     }
 
-    init(url: URL, image: NSImage, origin: NSPoint, clipboard: CaptureClipboard = CaptureClipboard()) {
+    // Sharp on whichever display the shelf ends up on.
+    static var previewScale: CGFloat { NSScreen.screens.map(\.backingScaleFactor).max() ?? 2 }
+
+    // Safe off the main thread: a new capture is decoded before the main thread hears of it.
+    static func preparePreview(for url: URL, imageSize: NSSize, scale: CGFloat) -> NSImage? {
+        let size = thumbSize(for: imageSize)
+        return downsampledImage(at: url, maxPixel: max(size.width, size.height) * scale)
+    }
+
+    init(url: URL, image: NSImage, origin: NSPoint, clipboard: CaptureClipboard = CaptureClipboard(), preview: NSImage? = nil) {
         self.url = url
         self.clipboard = clipboard
         self.visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         self.imageSize = image.size
-        self.thumbView = ThumbView(preview: ShelfItem.preview(for: url, imageSize: image.size, fallback: image),
+        self.thumbView = ThumbView(preview: preview ?? ShelfItem.preview(for: url, imageSize: image.size, fallback: image),
                                    fileURL: url)
 
         let size = ShelfItem.thumbSize(for: image.size)
@@ -1272,47 +1360,53 @@ final class ShelfItem: NSObject {
     }
 
     // On-device text recognition → clipboard.
+    // Every capture is already read for search, so this is usually instant.
     private func runOCR() {
+        guard ocrBtn.symbol != "ellipsis" else { return }   // already reading
+        if let text = indexedText?(url) {
+            if !text.isEmpty { clipboard.copyText(text, from: url) }
+            showOCRResult(found: !text.isEmpty)
+            return
+        }
         ocrBtn.setSymbol("ellipsis", label: "Working…")
         let u = url
         let revision = fileRevision(u)
         let clipboardCount = clipboard.currentChangeCount
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var text = ""
-            if let img = NSImage(contentsOf: u),
-               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                let req = VNRecognizeTextRequest()
-                req.recognitionLevel = .accurate
-                req.usesLanguageCorrection = true
-                try? VNImageRequestHandler(cgImage: cg).perform([req])
-                text = (req.results ?? [])
-                    .compactMap { $0.topCandidates(1).first?.string }
-                    .joined(separator: "\n")
-            }
+            let text = HistoryWindow.recognizeText(in: u) ?? ""
             DispatchQueue.main.async {
                 guard let self, !self.closed else { return }
                 guard revision != nil, fileRevision(u) == revision else {
                     self.ocrBtn.setSymbol("arrow.clockwise", label: "Retry OCR")
                     return
                 }
-                if text.isEmpty {
-                    self.ocrBtn.setSymbol("text.badge.xmark", label: "No text found")
-                } else if self.clipboard.currentChangeCount == clipboardCount {
-                    self.clipboard.copyText(text, from: u)
-                    self.ocrBtn.setSymbol("checkmark", label: "Copied")
-                } else {
+                guard text.isEmpty || self.clipboard.currentChangeCount == clipboardCount else {
                     self.ocrBtn.setSymbol("arrow.clockwise", label: "Retry OCR")
+                    return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    self.ocrBtn.setSymbol("text.viewfinder", label: "Copy Text (OCR)")
-                }
+                if !text.isEmpty { self.clipboard.copyText(text, from: u) }
+                self.showOCRResult(found: !text.isEmpty)
             }
+        }
+    }
+
+    private func showOCRResult(found: Bool) {
+        ocrBtn.setSymbol(found ? "checkmark" : "text.badge.xmark", label: found ? "Copied" : "No text found")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.ocrBtn.symbol != "ellipsis" else { return }
+            self.ocrBtn.setSymbol("text.viewfinder", label: "Copy Text (OCR)")
         }
     }
 
     // Upload to litterbox (catbox.moe's temp host, no account needed) and copy the URL.
     // The upload is public, so one stray click must not send it: arm first, upload on the second.
     private func linkClicked() {
+        if let link = uncopiedLink {
+            uncopiedLink = nil
+            clipboard.copyText(link)
+            showLinkResult("checkmark", label: "Link copied")
+            return
+        }
         if linkBtn.symbol == ShelfItem.armedLinkSymbol {
             linkGeneration += 1
             uploadLink()
@@ -1348,18 +1442,18 @@ final class ShelfItem: NSObject {
         guard fileUnchanged else {
             return (false, "exclamationmark.triangle", "File changed during upload — link not copied")
         }
-        guard clipboardUnchanged else { return (false, "exclamationmark.triangle", "Upload failed") }
+        guard clipboardUnchanged else { return (false, uncopiedLinkSymbol, "Uploaded — click to copy the link") }
         return (true, "checkmark", "Link copied")
     }
 
     // Anyone with the link can view it, so redact secrets first; expires after 72 hours.
     private func shareLink() {
         linkBtn.setSymbol("ellipsis", label: "Working…")
-        guard let fileData = try? Data(contentsOf: url) else {
+        let revision = contentRevision(url)
+        guard let fileData = try? Data(contentsOf: url), revision != nil, contentRevision(url) == revision else {
             showLinkResult("exclamationmark.triangle", label: "Upload failed")
             return
         }
-        let revision = fileRevision(url)
         let clipboardCount = clipboard.currentChangeCount
         var req = URLRequest(url: URL(string: "https://litterbox.catbox.moe/resources/internals/api.php")!)
         req.httpMethod = "POST"
@@ -1373,19 +1467,31 @@ final class ShelfItem: NSObject {
         body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"\(url.lastPathComponent)\"\r\nContent-Type: image/png\r\n\r\n".data(using: .utf8)!)
         body.append(fileData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        URLSession.shared.uploadTask(with: req, from: body) { [weak self] data, response, _ in
+        let task = URLSession.shared.uploadTask(with: req, from: body) { [weak self] data, response, _ in
             DispatchQueue.main.async {
                 guard let self, !self.closed else { return }
+                self.uploadTask = nil
                 let link = data.flatMap { String(data: $0, encoding: .utf8) }?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let result = ShelfItem.shareResult(
                     link: link, status: (response as? HTTPURLResponse)?.statusCode,
-                    fileUnchanged: revision != nil && fileRevision(self.url) == revision,
+                    fileUnchanged: contentRevision(self.url) == revision,
                     clipboardUnchanged: self.clipboard.currentChangeCount == clipboardCount)
                 if result.copy, let link { self.clipboard.copyText(link) }
-                self.showLinkResult(result.symbol, label: result.label)
+                self.finishShare(result, link: link)
             }
-        }.resume()
+        }
+        uploadRevision = revision
+        uploadTask = task
+        task.resume()
+    }
+
+    private func finishShare(_ result: (copy: Bool, symbol: String, label: String), link: String?) {
+        if result.symbol == ShelfItem.uncopiedLinkSymbol {   // stays up until clicked
+            uncopiedLink = link
+            linkGeneration += 1
+            linkBtn.setSymbol(result.symbol, label: result.label)
+        } else { showLinkResult(result.symbol, label: result.label) }
     }
 
     private func openEditor(tool: Tool) {
@@ -1395,6 +1501,7 @@ final class ShelfItem: NSObject {
     func close() {
         guard !closed else { return }
         closed = true
+        uploadTask?.cancel()   // closing the thumbnail stops the share
         watcher?.cancel()
         watcher = nil
         panel.orderOut(nil)
@@ -1439,6 +1546,9 @@ final class ShelfItem: NSObject {
             if !FileManager.default.fileExists(atPath: url.path) { close() }
             return
         }
+        // The pixels the user agreed to share are gone: disarm, and stop sending the old ones.
+        if linkBtn.symbol == ShelfItem.armedLinkSymbol { linkBtn.setSymbol("link", label: "Share Link (72h)") }
+        if uploadTask != nil, contentRevision(url) != uploadRevision { uploadTask?.cancel() }
         imageSize = img.size
         thumbView.preview = ShelfItem.preview(for: url, imageSize: img.size, fallback: img)
         layout()
@@ -1601,7 +1711,7 @@ final class HistoryWindow: NSObject {
         if !q.isEmpty {
             urls = urls.filter {
                 $0.lastPathComponent.lowercased().contains(q)
-                    || (index.text(for: $0)?.lowercased().contains(q) ?? false)
+                    || (index.text(for: $0)?.replacingOccurrences(of: "\n", with: " ").lowercased().contains(q) ?? false)
             }
         }
         let files = urls.map { "\($0.path)|\(fileRevision($0) ?? "missing")" }
@@ -1649,8 +1759,10 @@ final class HistoryWindow: NSObject {
         do { try VNImageRequestHandler(cgImage: cg).perform([req]) } catch { return nil }
         return (req.results ?? [])
             .compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: " ")
+            .joined(separator: "\n")
     }
+
+    func indexedText(for url: URL) -> String? { index.text(for: url) }
 
     // Called on every new capture so search is current without reopening the window.
     func indexFile(_ url: URL) {
@@ -1838,8 +1950,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openEditor(url: url, tool: .pen, query: query)
     }
 
-    private func saveCapture(_ data: Data, to url: URL) throws {
+    private func saveCapture(_ data: Data, to url: URL, didWrite: () -> Void = {}) throws {
         try CaptureFiles.save(data, to: url)
+        didWrite()
         clipboard.refreshAfterSave(url)
         try history.reindex(url)
         for item in items where item.url == url { item.reloadFromDisk() }
@@ -1848,10 +1961,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func openEditor(url: URL, tool: Tool, query: String? = nil) {
         if let existing = editors[url] { existing.show(); return }
+        var opened = contentRevision(url)   // read before the pixels, so a change in between is caught
         guard let image = NSImage(contentsOf: url) else { return }
-        let e = EditorController(image: image, tool: tool) { [weak self] data in
+        let replace: (Data) throws -> Void = { [weak self] data in
             guard let self else { throw CocoaError(.fileWriteUnknown) }
-            try self.saveCapture(data, to: url)
+            try self.saveCapture(data, to: url) { opened = contentRevision(url) }
+        }
+        let e = EditorController(image: image, tool: tool) { data in
+            // A deleted file is not a conflict: the save itself reports it.
+            if let now = contentRevision(url), now != opened { throw SaveConflict() }
+            try replace(data)
+        }
+        e.onReplace = replace
+        e.onSaveCopy = { [weak self] data in
+            guard let self else { throw CocoaError(.fileWriteUnknown) }
+            let copy = CaptureFiles.destination(in: self.directory)
+            try data.write(to: copy, options: .atomic)
+            self.showThumb(for: copy)
         }
         e.onClosed = { [weak self, weak e] in
             guard let self, self.editors[url] === e else { return }
@@ -1887,9 +2013,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                for f in old where self.editors[f] == nil {
-                    let date = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                    if let date, date < cutoff { try? FileManager.default.removeItem(at: f) }
+                for f in old where self.editors[f] == nil && CaptureFiles.isStale(f, cutoff: cutoff) {
+                    try? FileManager.default.removeItem(at: f)
                 }
                 self.history.prune()
             }
@@ -2004,23 +2129,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         p.arguments = (interactive ? ["-i"] : ["-m"]) + [url.path]
-        p.terminationHandler = { [weak self] process in
+        let scale = ShelfItem.previewScale
+        p.terminationHandler = { [weak self] process in   // runs on a background thread
+            let preview = NSImage(contentsOf: url).flatMap {
+                ShelfItem.preparePreview(for: url, imageSize: $0.size, scale: scale)
+            }
             DispatchQueue.main.async {
                 self?.captureFinished(url: url, status: process.terminationStatus,
-                                      reason: process.terminationReason)
+                                      reason: process.terminationReason, preview: preview)
             }
         }
         do { try p.run() }
         catch { NSLog("SnapShelf capture could not start: %@", error.localizedDescription) }
     }
 
-    private func captureFinished(url: URL, status: Int32, reason: Process.TerminationReason) {
+    private func captureFinished(url: URL, status: Int32, reason: Process.TerminationReason,
+                                 preview: NSImage? = nil) {
         guard CaptureFiles.succeeded(at: url, status: status, reason: reason) else {
             try? FileManager.default.removeItem(at: url)
             explainPermissionIfNeeded()
             return
         }
-        showThumb(for: url)
+        showThumb(for: url, preview: preview)
     }
 
     // Never requests access (no system prompt from here) and never stops a capture.
@@ -2042,7 +2172,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Thumbnail shelf
 
-    private func showThumb(for url: URL) {
+    private func showThumb(for url: URL, preview: NSImage? = nil) {
+        // Being edited: its thumbnail is hidden, so bring the editor forward instead.
+        if let editor = editors[url] { editor.show(); return }
         if let existing = items.first(where: { $0.url == url }) {
             items.removeAll { $0 === existing }
             items.append(existing)
@@ -2050,7 +2182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         guard let image = NSImage(contentsOf: url), NSScreen.main != nil else { return }
-        let item = ShelfItem(url: url, image: image, origin: .zero, clipboard: clipboard)
+        let item = ShelfItem(url: url, image: image, origin: .zero, clipboard: clipboard, preview: preview)
+        item.indexedText = { [weak self] in self?.history.indexedText(for: $0) }
         item.onClosed = { [weak self] it in
             self?.items.removeAll { $0 === it }
             self?.reflowShelf()
@@ -2058,9 +2191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.onSaved = { [weak self] in self?.history.fileChanged($0) }
         item.onEdit = { [weak self] url, tool in self?.openEditor(url: url, tool: tool) }
         item.onLayoutChanged = { [weak self] in self?.reflowShelf() }
-        item.isEditing = editors[url] != nil
         items.append(item)
         reflowShelf()
+        closeOverflow()
 
         // Auto-copy: capture is on the clipboard immediately, no button needed.
         clipboard.copy(url)
@@ -2078,11 +2211,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let frames = ShelfItem.frames(for: visible.map { $0.panel.frame.size }, in: screen.visibleFrame)
         for item in items where item.isEditing { item.panel.orderOut(nil) }
         for (item, frame) in zip(visible, frames) {
+            item.isOverflow = frame == nil
             if let frame {
                 item.panel.setFrame(frame, display: true)
                 item.panel.orderFrontRegardless()
             } else { item.panel.orderOut(nil) }
         }
+    }
+
+    // Thumbnails pushed off a full shelf used to stay alive, hidden, until Dismiss All. Only a
+    // new capture closes them, so unplugging a display never does; History still has them.
+    private func closeOverflow() {
+        for item in items where item.isOverflow && !item.isEditing && !item.isSharing { item.close() }
     }
 
     private func menuThumbKey(_ f: URL) -> String {
@@ -2139,7 +2279,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openFolder() { NSWorkspace.shared.open(directory) }
 
     @objc private func dismissAll() {
+        isReflowing = true   // one layout at the end, not one per thumbnail
         for item in items { item.close() }
+        isReflowing = false
+        reflowShelf()
     }
 }
 
