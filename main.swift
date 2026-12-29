@@ -1442,6 +1442,10 @@ final class ShelfItem: NSObject {
     private func linkClicked() {
         if let link = uncopiedLink {
             uncopiedLink = nil
+            guard contentRevision(url) == uploadRevision else {   // the link shows older pixels
+                showLinkResult("exclamationmark.triangle", label: "File changed since upload — link not copied")
+                return
+            }
             clipboard.copyText(link)
             showLinkResult("checkmark", label: "Link copied")
             return
@@ -1589,7 +1593,14 @@ final class ShelfItem: NSObject {
         }
         // The pixels the user agreed to share are gone: disarm, and stop sending the old ones.
         if linkBtn.symbol == ShelfItem.armedLinkSymbol { linkBtn.setSymbol("link", label: "Share Link (72h)") }
-        if uploadTask != nil, contentRevision(url) != uploadRevision { uploadTask?.cancel() }
+        if contentRevision(url) != uploadRevision {
+            uploadTask?.cancel()
+            if uncopiedLink != nil {   // never hand out the version from before a redaction
+                uncopiedLink = nil
+                linkGeneration += 1
+                linkBtn.setSymbol("link", label: "Share Link (72h)")
+            }
+        }
         imageSize = img.size
         thumbView.preview = ShelfItem.preview(for: url, imageSize: img.size, fallback: img)
         layout()
@@ -2168,9 +2179,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func runCapture(interactive: Bool) {
         let url = CaptureFiles.destination(in: directory)
 
+        // Full screen: remember what was captured, the pointer may move before it finishes.
+        // Area: the selection ends wherever the pointer is at the end.
+        let display = interactive ? nil : Displays.underPointer
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        p.arguments = (interactive ? ["-i"] : Displays.captureArguments(for: Displays.underPointer, active: Displays.active))
+        p.arguments = (interactive ? ["-i"] : Displays.captureArguments(for: display, active: Displays.active))
             + [url.path]
         let scale = ShelfItem.previewScale
         p.terminationHandler = { [weak self] process in   // runs on a background thread
@@ -2179,7 +2194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 self?.captureFinished(url: url, status: process.terminationStatus,
-                                      reason: process.terminationReason, preview: preview)
+                                      reason: process.terminationReason, preview: preview, display: display)
             }
         }
         do { try p.run() }
@@ -2187,13 +2202,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func captureFinished(url: URL, status: Int32, reason: Process.TerminationReason,
-                                 preview: NSImage? = nil) {
+                                 preview: NSImage? = nil, display: CGDirectDisplayID? = nil) {
         guard CaptureFiles.succeeded(at: url, status: status, reason: reason) else {
             try? FileManager.default.removeItem(at: url)
             explainPermissionIfNeeded()
             return
         }
-        showThumb(for: url, preview: preview)
+        showThumb(for: url, preview: preview, display: display)
     }
 
     // Never requests access (no system prompt from here) and never stops a capture.
@@ -2215,10 +2230,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Thumbnail shelf
 
-    private func showThumb(for url: URL, preview: NSImage? = nil) {
+    private func showThumb(for url: URL, preview: NSImage? = nil, display: CGDirectDisplayID? = nil) {
         // Being edited: its thumbnail is hidden, so bring the editor forward instead.
         if let editor = editors[url] { editor.show(); return }
-        shelfDisplay = Displays.underPointer
+        shelfDisplay = display ?? Displays.underPointer ?? shelfDisplay
         if let existing = items.first(where: { $0.url == url }) {
             items.removeAll { $0 === existing }
             items.append(existing)

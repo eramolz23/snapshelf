@@ -46,6 +46,7 @@ extension ShelfItem {
     var testButtons: [ActionButton] { buttons }
     var testBar: HoverBar { bar }
     func testFinishShare(_ link: String) {
+        uploadRevision = contentRevision(url)
         finishShare(ShelfItem.shareResult(link: link, status: 200, fileUnchanged: true, clipboardUnchanged: false), link: link)
     }
     func testHover(_ on: Bool) { setHover(on) }
@@ -63,6 +64,10 @@ extension AppDelegate {
     var testItems: [ShelfItem] { items }
     func testRestart() { restartApp() }
     func testCaptureFinished(_ url: URL, status: Int32) { captureFinished(url: url, status: status, reason: .exit) }
+    func testCaptured(_ url: URL, display: CGDirectDisplayID) {
+        captureFinished(url: url, status: 0, reason: .exit, display: display)
+    }
+    var testShelfDisplay: CGDirectDisplayID? { shelfDisplay }
     func testScheduleCleanup() { scheduleCleanup() }
     var testCleanupTimer: Timer? { cleanupTimer }
 }
@@ -165,7 +170,7 @@ let clipboard = CaptureClipboard(pasteboard: pb)
 // Every SF Symbol main.swift uses (toolbar + transient states); a typo renders an empty button.
 let toolbarSymbols = ["doc.on.doc", "text.viewfinder", "crop", "pencil.tip.crop.circle", "link", "xmark",
                       "checkmark", "ellipsis", "arrow.clockwise", "text.badge.xmark", "exclamationmark.triangle",
-                      "arrow.up.circle.fill"]
+                      "arrow.up.circle.fill", "doc.on.clipboard"]
 for symbol in toolbarSymbols {
     check(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil, "SF Symbol \(symbol) resolves")
 }
@@ -258,6 +263,15 @@ check(linkButton.toolTip == "Uploaded — click to copy the link" && wideItem.is
 linkButton.performClick(nil)
 check(pb.string(forType: .string) == "https://x.test/kept.png" && linkUploads == 1 && !wideItem.isSharing,
       "clicking then copies the kept link without uploading again")
+pb.clearContents(); pb.setString("mine", forType: .string)
+wideItem.testFinishShare("https://x.test/unredacted.png")
+try CaptureFiles.save(narrowData, to: wideURL)
+linkButton.performClick(nil)   // before the file watcher has noticed
+check(pb.string(forType: .string) == "mine" && !wideItem.isSharing, "a kept link is not copied once the capture has changed")
+wideItem.testFinishShare("https://x.test/unredacted.png")
+try CaptureFiles.save(wideData, to: wideURL)
+wideItem.reloadFromDisk()
+check(!wideItem.isSharing && linkButton.symbol == "link", "an edit drops the kept link to the older version")
 wideItem.testFinishShare("https://x.test/closed.png")
 var ocrText: String? = "line one\nline two"
 wideItem.indexedText = { _ in ocrText }
@@ -816,6 +830,10 @@ grantedApp.hasScreenCaptureAccess = { true }
 grantedApp.explainPermission = { grantedExplained += 1 }
 grantedApp.testCaptureFinished(failedCapture, status: 1)
 check(grantedExplained == 0 && grantedApp.testItems.isEmpty, "a cancelled capture with access granted stays silent")
+captureApp.testDismiss()
+captureApp.testCaptured(goodCapture, display: 4242)
+check(captureApp.testShelfDisplay == 4242 && captureApp.testItems.count == 1,
+      "the shelf follows the captured display, not where the pointer went next")
 captureApp.testDismiss()
 
 // S7: old captures are cleaned at launch and again every 24 hours, sparing an open editor.
