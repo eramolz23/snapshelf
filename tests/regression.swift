@@ -13,6 +13,10 @@ extension EditorController {
     func testMark(_ annotation: Annotation) { canvas.addMark(annotation) }
     var testHighlights: [NSRect] { canvas.searchHighlights }
     func testUndo() { canvas.undo() }
+    func testRedo() { canvas.redo() }
+    func testTool(_ tool: Tool) { toolPicker.selectedSegment = tool.rawValue; toolChanged() }
+    func testPickColor(_ c: NSColor) { colorWell.color = c; colorChanged() }
+    var testColor: NSColor { canvas.color }
     func testCrop(_ rect: NSRect) { canvas.testCrop(rect) }
     func testButton(_ title: String) -> NSButton? { findButton(title, in: window.contentView) }
     func testBeginText(at point: NSPoint) { beginText(at: point) }
@@ -41,6 +45,9 @@ extension ShelfItem {
     var testToolbarImages: [NSImage?] { buttons.map(\.image) }
     var testButtons: [ActionButton] { buttons }
     var testBar: HoverBar { bar }
+    func testFinishShare(_ link: String) {
+        finishShare(ShelfItem.shareResult(link: link, status: 200, fileUnchanged: true, clipboardUnchanged: false), link: link)
+    }
     func testHover(_ on: Bool) { setHover(on) }
     func testHit(_ point: NSPoint) -> NSView? { panel.contentView?.hitTest(point) }
     var testThumb: NSView { thumbView }
@@ -245,6 +252,21 @@ check(!linkChanged.copy && linkChanged.symbol == "exclamationmark.triangle"
       && linkChanged.label == "File changed during upload — link not copied", "file changed during upload says so and copies nothing")
 let linkFailed = ShelfItem.shareResult(link: nil, status: nil, fileUnchanged: true, clipboardUnchanged: true)
 check(!linkFailed.copy && linkFailed.label == "Upload failed", "network failure still reports Upload failed")
+wideItem.testFinishShare("https://x.test/kept.png")
+check(linkButton.toolTip == "Uploaded — click to copy the link" && wideItem.isSharing,
+      "an upload that finds a busy clipboard says it uploaded, not that it failed")
+linkButton.performClick(nil)
+check(pb.string(forType: .string) == "https://x.test/kept.png" && linkUploads == 1 && !wideItem.isSharing,
+      "clicking then copies the kept link without uploading again")
+wideItem.testFinishShare("https://x.test/closed.png")
+var ocrText: String? = "line one\nline two"
+wideItem.indexedText = { _ in ocrText }
+buttons[1].performClick(nil)
+check(pb.string(forType: .string) == ocrText && buttons[1].toolTip == "Copied", "Copy Text reuses the indexed text at once, line breaks intact")
+let textCount = pb.changeCount
+ocrText = ""
+buttons[1].performClick(nil)
+check(pb.changeCount == textCount && buttons[1].toolTip == "No text found", "a capture known to hold no text leaves the clipboard alone")
 wideItem.close()
 narrowItem.close()
 clipboard.copy(url)
@@ -252,6 +274,8 @@ let oldCount = pb.changeCount
 try CaptureFiles.save(blue, to: url)
 clipboard.refreshAfterSave(url)
 check(pb.changeCount > oldCount, "successful save replaces the owned image pasteboard")
+check(pb.data(forType: .png) == blue && pb.pasteboardItems?.first?.types.first == .png
+      && pb.pasteboardItems?.count == 2, "the clipboard holds the PNG bytes plus the file")
 check(pixel(pb.data(forType: .tiff)!).blueComponent > 0.9, "clipboard pixels are the edited blue image")
 clipboard.copy(other)
 let otherCount = pb.changeCount
@@ -822,6 +846,161 @@ check(waitUntil("daily cleanup") { !FileManager.default.fileExists(atPath: stale
       "the daily cleanup removes newly stale captures and spares one open in the editor")
 cleanupTimer?.invalidate()
 cleanupApp.testEditors.values.forEach { $0.close() }
+
+// Colour, blur geometry, redo and per-tool colours.
+let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+func p3Context(_ w: Int, _ h: Int) -> CGContext {
+    CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: p3,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+}
+func p3Bytes(_ image: CGImage, x: Int, y: Int) -> [Int] {   // y from the top
+    let c = p3Context(image.width, image.height)
+    c.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let bytes = c.data!.assumingMemoryBound(to: UInt8.self)
+    return (0..<3).map { Int(bytes[y * c.bytesPerRow + x * 4 + $0]) }
+}
+let vivid = p3Context(200, 160)
+vivid.setFillColor(CGColor(colorSpace: p3, components: [1, 0, 0, 1])!)
+vivid.fill(CGRect(x: 0, y: 0, width: 200, height: 160))
+vivid.setFillColor(CGColor(colorSpace: p3, components: [0, 1, 0, 1])!)
+vivid.fill(CGRect(x: 100, y: 0, width: 100, height: 160))   // right half green
+let vividCanvas = EditorCanvas(image: NSImage(cgImage: vivid.makeImage()!, size: NSSize(width: 100, height: 80)))
+let vividSaved = NSBitmapImageRep(data: vividCanvas.renderPNG()!)!
+check(p3Bytes(vividSaved.cgImage!, x: 20, y: 20) == [255, 0, 0] && p3Bytes(vividSaved.cgImage!, x: 180, y: 20) == [0, 255, 0],
+      "saving keeps Display P3 reds and greens exactly")
+check(vividSaved.size == NSSize(width: 100, height: 80) && vividSaved.pixelsWide == 200, "saving keeps the Retina resolution")
+let greenTile = vividCanvas.testPixelTile(NSRect(x: 60, y: 10, width: 36, height: 36))!
+let tileCG = greenTile.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+check(p3Bytes(tileCG, x: 0, y: 0) == [0, 255, 0], "blur samples the region under it")
+// Vertical orientation: only the bottom strip (image coordinates) is redacted.
+vividCanvas.addMark(.redact(NSRect(x: 0, y: 0, width: 100, height: 20)))
+let lowTile = vividCanvas.testPixelTile(NSRect(x: 60, y: 0, width: 30, height: 20))!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+let highTile = vividCanvas.testPixelTile(NSRect(x: 60, y: 60, width: 30, height: 20))!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+check(p3Bytes(lowTile, x: 0, y: 0) == [0, 0, 0] && p3Bytes(highTile, x: 0, y: 0) == [0, 255, 0], "blur regions are not flipped vertically")
+
+func mouse(_ type: NSEvent.EventType, _ p: NSPoint, in view: NSView) -> NSEvent {
+    NSEvent.mouseEvent(with: type, location: view.convert(p, to: nil), modifierFlags: [], timestamp: 0,
+                       windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+}
+let blurCanvas = EditorCanvas(image: NSImage(cgImage: vivid.makeImage()!, size: NSSize(width: 100, height: 80)))
+blurCanvas.frame = NSRect(x: 0, y: 0, width: 100, height: 80)
+blurCanvas.tool = .blur
+blurCanvas.mouseDown(with: mouse(.leftMouseDown, NSPoint(x: 60, y: 40), in: blurCanvas))
+blurCanvas.mouseUp(with: mouse(.leftMouseUp, NSPoint(x: 160, y: 140), in: blurCanvas))
+if case .blur(let r, _)? = blurCanvas.marks.first?.a {
+    check(r == NSRect(x: 60, y: 40, width: 40, height: 40), "blur dragged past the edge stops at the image")
+} else { check(false, "blur dragged past the edge still applies") }
+
+let redoCanvas = EditorCanvas(image: NSImage(data: red)!)
+redoCanvas.addMark(.redact(NSRect(x: 0, y: 0, width: 50, height: 50)))
+redoCanvas.testCrop(NSRect(x: 10, y: 10, width: 40, height: 40))
+let edited = redoCanvas.renderPNG()
+redoCanvas.undo(); redoCanvas.undo()
+check(!redoCanvas.hasEdits && redoCanvas.marks.isEmpty, "undo walks back to the original")
+redoCanvas.redo(); redoCanvas.redo(); redoCanvas.redo()
+check(redoCanvas.renderPNG() == edited && redoCanvas.hasEdits, "redo restores the mark and the crop, and stops at the end")
+redoCanvas.undo()
+redoCanvas.addMark(.box(NSRect(x: 5, y: 5, width: 20, height: 20), .black))
+let branched = redoCanvas.renderPNG()
+redoCanvas.redo()
+check(redoCanvas.renderPNG() == branched, "a new edit clears redo")
+
+let toolEditor = EditorController(image: NSImage(data: red)!, tool: .pen) { _ in }
+toolEditor.testTool(.highlight)
+check(toolEditor.testColor == .systemYellow, "the highlighter starts yellow")
+toolEditor.testTool(.arrow)
+check(toolEditor.testColor == .systemRed, "leaving the highlighter restores the pen colour")
+toolEditor.testPickColor(.systemBlue)
+toolEditor.testTool(.highlight); toolEditor.testPickColor(.systemGreen); toolEditor.testTool(.pen)
+check(toolEditor.testColor == .systemBlue, "a picked pen colour survives the highlighter")
+toolEditor.testTool(.highlight)
+check(toolEditor.testColor == .systemGreen, "a picked highlighter colour is remembered")
+toolEditor.testMark(.box(NSRect(x: 5, y: 5, width: 20, height: 20), .red))
+toolEditor.window.makeFirstResponder(toolEditor.window.initialFirstResponder)
+press(key("z", 6, .command, in: toolEditor.window), in: toolEditor.window)
+press(key("Z", 6, [.command, .shift], in: toolEditor.window), in: toolEditor.window)
+check(toolEditor.testMarkCount == 1, "⇧⌘Z redoes what ⌘Z undid")
+toolEditor.close()
+
+// A capture changed by another app while its editor is open.
+let conflictDir = root.appendingPathComponent("conflict")
+try FileManager.default.createDirectory(at: conflictDir, withIntermediateDirectories: true)
+let conflictURL = conflictDir.appendingPathComponent("shared.png")
+let conflictApp = AppDelegate(directory: conflictDir, pasteboard: pb)
+var conflictAsked = 0
+func conflictedEditor(_ choice: EditorController.ConflictChoice, outside: Bool = true) throws -> EditorController {
+    try red.write(to: conflictURL)
+    conflictApp.testEdit(conflictURL)
+    let e = conflictApp.testEditors[conflictURL]!
+    e.testMark(.redact(NSRect(x: 0, y: 0, width: 100, height: 80)))
+    e.resolveConflict = { decide in conflictAsked += 1; decide(choice) }
+    if outside { try blue.write(to: conflictURL, options: .atomic) }
+    e.attemptTestSave()
+    return e
+}
+let keptEditor = try conflictedEditor(.keepEditing)
+check(try conflictAsked == 1 && Data(contentsOf: conflictURL) == blue && conflictApp.testEditors[conflictURL] === keptEditor,
+      "Done never overwrites an outside edit without asking")
+keptEditor.confirmDiscard = { $0(true) }
+keptEditor.window.performClose(nil)
+_ = try conflictedEditor(.saveCopy)
+let copies = capturedFiles(in: conflictDir).filter { $0.lastPathComponent != "shared.png" }
+check(try copies.count == 1 && Data(contentsOf: conflictURL) == blue && pixel(Data(contentsOf: copies[0])).redComponent < 0.01
+      && conflictApp.testEditors.isEmpty, "Save as New Capture keeps both versions")
+_ = try conflictedEditor(.replace)
+check(try pixel(Data(contentsOf: conflictURL)).blueComponent < 0.01 && conflictApp.testEditors.isEmpty, "Replace saves over the outside edit")
+conflictAsked = 0
+try red.write(to: conflictURL)
+conflictApp.testEdit(conflictURL)
+let touchedEditor = conflictApp.testEditors[conflictURL]!
+touchedEditor.resolveConflict = { _ in conflictAsked += 1 }
+touchedEditor.testMark(.redact(NSRect(x: 0, y: 0, width: 100, height: 80)))
+setxattr(conflictURL.path, "com.apple.lastuseddate#PS", "x", 1, 0, 0)   // what opening it in Preview does
+touchedEditor.attemptTestSave()
+check(conflictAsked == 0 && conflictApp.testEditors.isEmpty, "merely viewing the file elsewhere is not a conflict")
+conflictApp.testDismiss()
+
+// Trash, reopening an edited capture, overflow and displays.
+let shelfDir = root.appendingPathComponent("shelf")
+try FileManager.default.createDirectory(at: shelfDir, withIntermediateDirectories: true)
+let shelfApp = AppDelegate(directory: shelfDir, pasteboard: pb)
+var trashed: [URL] = []
+shelfApp.moveToTrash = { trashed.append($0); try FileManager.default.removeItem(at: $0) }
+let shelfURLs = (0..<30).map { shelfDir.appendingPathComponent("s\($0).png") }
+for u in shelfURLs { try red.write(to: u); shelfApp.testPin(u) }
+let kept = shelfApp.testItems
+check(kept.count < 30 && kept.count > 1 && kept.last?.url == shelfURLs.last && kept.allSatisfy { !$0.isOverflow },
+      "thumbnails pushed off a full shelf are closed, the newest kept")
+check(shelfURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "closing overflow never deletes a capture")
+let victim = kept.last!
+let trashItem = victim.panel.contentView!.menu!.items[0]
+check(trashItem.title == "Move to Trash", "right-click offers Move to Trash")
+_ = trashItem.target!.perform(trashItem.action!, with: trashItem)
+check(trashed == [victim.url] && victim.testClosed && !shelfApp.testItems.contains { $0 === victim }, "Move to Trash trashes the file and closes its thumbnail")
+let openURL = shelfApp.testItems[0].url
+shelfApp.testEdit(openURL)
+let openEditor = shelfApp.testEditors[openURL]!
+openEditor.window.orderOut(nil)
+shelfApp.testPin(openURL)
+check(openEditor.window.isVisible, "picking a capture that is open in the editor brings the editor forward")
+openEditor.close()
+shelfApp.testDismiss()
+check(shelfApp.testItems.isEmpty, "dismiss all empties the shelf")
+check(Displays.captureArguments(for: 7, active: [7, 9]) == ["-m"] && Displays.captureArguments(for: 9, active: [7, 9]) == ["-D", "2"]
+      && Displays.captureArguments(for: nil, active: [7, 9]) == ["-m"] && Displays.captureArguments(for: 5, active: [7, 9]) == ["-m"],
+      "full screen captures the display under the pointer, or the main one when unsure")
+
+// A file replaced after cleanup listed it is new, whatever date its URL cached.
+let swapped = try agedCapture("swapped.png", days: 61)
+let cutoff = Date().addingTimeInterval(-60 * 86400)
+let listed = capturedFiles(in: cleanupDir).first { $0.lastPathComponent == "swapped.png" }!
+check(CaptureFiles.isStale(listed, cutoff: cutoff), "an old capture is stale")
+try blue.write(to: swapped, options: .atomic)
+check(!CaptureFiles.isStale(listed, cutoff: cutoff), "a capture replaced after listing is no longer stale")
+let oldFolder = cleanupDir.appendingPathComponent("folder.png")
+try FileManager.default.createDirectory(at: oldFolder, withIntermediateDirectories: true)
+try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: oldFolder.path)
+check(!CaptureFiles.isStale(oldFolder, cutoff: cutoff), "a folder is never cleaned up")
 
 if failures > 0 { exit(1) }
 print("All regression checks passed")

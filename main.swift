@@ -302,6 +302,30 @@ private func downsampledImage(at url: URL, maxPixel: CGFloat) -> NSImage? {
     return NSImage(cgImage: cg, size: .zero)
 }
 
+// Displays: capture the one under the pointer, and keep the shelf where the last capture was.
+enum Displays {
+    static func id(of screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    static var underPointer: CGDirectDisplayID? {
+        let p = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) }.flatMap(id)
+    }
+
+    static var active: [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    // screencapture numbers displays from 1 = main, the same order CoreGraphics lists them.
+    static func captureArguments(for display: CGDirectDisplayID?, active: [CGDirectDisplayID]) -> [String] {
+        guard let display, let i = active.firstIndex(of: display), i > 0 else { return ["-m"] }
+        return ["-D", String(i + 1)]
+    }
+}
+
 // Hotkeys — edit here, rebuild with build.sh. id 1 = area capture, id 2 = full screen.
 // Command-Control shortcuts avoid conflicts with macOS system screenshot hotkeys.
 private let hotkeys: [(keyCode: Int, modifiers: Int, id: UInt32)] = [
@@ -514,12 +538,10 @@ final class EditorCanvas: NSView {
     var onTextRequest: ((NSPoint) -> Void)?   // image-point where user clicked with text tool
     private(set) var editGeneration = 0
 
-    // Undo stack: annotations undo one mark, crops restore the pre-crop state.
-    private enum EditOp {
-        case mark
-        case crop(NSImage, [Mark])
-    }
-    private var ops: [EditOp] = []
+    // One snapshot per edit. Images are shared references, so a snapshot costs almost nothing.
+    private typealias State = (image: NSImage, marks: [Mark])
+    private var undoStack: [State] = []
+    private var redoStack: [State] = []
 
     private var currentPen: [NSPoint] = []
     private var dragStart: NSPoint?
@@ -640,38 +662,47 @@ final class EditorCanvas: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "z" {
-            undo()
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
+            event.modifierFlags.contains(.shift) ? redo() : undo()
             return
         }
         super.keyDown(with: event)
     }
 
     // Something applied that a save would keep. Undoing back to the original is clean again.
-    var hasEdits: Bool { !ops.isEmpty }
+    var hasEdits: Bool { !undoStack.isEmpty }
 
-    func addMark(_ a: Annotation) {
+    private func willEdit() {
         editGeneration += 1
         searchHighlights = []
+        undoStack.append((image, marks))
+        redoStack = []
+    }
+
+    func addMark(_ a: Annotation) {
+        willEdit()
         var w = Self.strokeWidth(for: image) * widthScale
         if case .highlight = a { w *= 5 }
         marks.append(Mark(a: a, width: w))
-        ops.append(.mark)
     }
 
     func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append((image, marks))
+        restore(previous)
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append((image, marks))
+        restore(next)
+    }
+
+    private func restore(_ state: State) {
         editGeneration += 1
         searchHighlights = []
-        switch ops.popLast() {
-        case .mark:
-            _ = marks.popLast()
-        case .crop(let prevImage, let prevMarks):
-            image = prevImage
-            marks = prevMarks
-        case nil:
-            break
-        }
-        needsDisplay = true
+        image = state.image
+        marks = state.marks
     }
 
     private func applyCrop(imageRect r: NSRect) {
@@ -682,9 +713,7 @@ final class EditorCanvas: NSView {
         let px = CGRect(x: r.minX * s, y: (image.size.height - r.maxY) * s,
                         width: r.width * s, height: r.height * s).integral
         guard px.width > 2, px.height > 2, let cropped = cg.cropping(to: px) else { return }
-        ops.append(.crop(image, marks))
-        editGeneration += 1
-        searchHighlights = []
+        willEdit()
         image = NSImage(cgImage: cropped, size: NSSize(width: px.width / s, height: px.height / s))
         let d = NSPoint(x: -r.minX, y: -r.minY)
         marks = marks.map { Mark(a: $0.a.translated(by: d), width: $0.width) }
@@ -815,6 +844,12 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         undoBtn.onClick = { [weak self] in self?.canvas.undo() }
         undoBtn.sizeToFit()
 
+        let redoBtn = ActionButton(title: "Redo")
+        redoBtn.bezelStyle = .rounded
+        redoBtn.showsBorderOnlyWhileMouseInside = false
+        redoBtn.onClick = { [weak self] in self?.canvas.redo() }
+        redoBtn.sizeToFit()
+
         let cancelBtn = ActionButton(title: "Cancel")
         cancelBtn.bezelStyle = .rounded
         cancelBtn.showsBorderOnlyWhileMouseInside = false
@@ -832,7 +867,7 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         doneBtn.sizeToFit()
 
         let container = EditorContainer(canvas: canvas, barHeight: barH,
-                                        barItems: [toolPicker, widthPicker, colorWell, undoBtn],
+                                        barItems: [toolPicker, widthPicker, colorWell, undoBtn, redoBtn],
                                         rightItems: [cancelBtn, doneBtn])
         window.contentView = container
         window.initialFirstResponder = canvas
@@ -840,7 +875,7 @@ final class EditorController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // Never narrower than the toolbar: a narrow capture used to open a 480pt window
         // with Undo past the right edge and Cancel/Done drawn over the S/M/L picker.
         let barMin = 12 + toolPicker.frame.width + 10 + widthPicker.frame.width + 10 + 44 + 10
-            + undoBtn.frame.width + 10 + 24 + cancelBtn.frame.width + 8 + doneBtn.frame.width + 12
+            + undoBtn.frame.width + 10 + redoBtn.frame.width + 10 + 24 + cancelBtn.frame.width + 8 + doneBtn.frame.width + 12
         if content.width < barMin {
             window.setContentSize(NSSize(width: barMin, height: content.height))
         }
@@ -1176,6 +1211,7 @@ final class ShelfItem: NSObject {
     var onClosed: ((ShelfItem) -> Void)?
     var onSaved: ((URL) -> Void)?   // editor wrote a new version of the file
     var onEdit: ((URL, Tool) -> Void)?
+    var onTrash: ((ShelfItem) -> Void)?
     var onLayoutChanged: (() -> Void)?
     var indexedText: ((URL) -> String?)?   // text already read for search, if current
     var isOverflow = false   // no room on the shelf; the next capture closes it
@@ -1280,6 +1316,9 @@ final class ShelfItem: NSObject {
         container.layer?.borderWidth = 0.5
         container.layer?.borderColor = NSColor.white.withAlphaComponent(0.5).cgColor
         container.onHover = { [weak self] in self?.setHover($0) }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Move to Trash", action: #selector(trashClicked), keyEquivalent: "").target = self
+        container.menu = menu   // right-click anywhere on the thumbnail
 
         thumbView.onClick = { [weak self] in self?.openEditor(tool: .pen) }
         copyBtn.onClick = { [weak self] in self?.copyToClipboard() }
@@ -1493,6 +1532,8 @@ final class ShelfItem: NSObject {
             linkBtn.setSymbol(result.symbol, label: result.label)
         } else { showLinkResult(result.symbol, label: result.label) }
     }
+
+    @objc private func trashClicked() { onTrash?(self) }
 
     private func openEditor(tool: Tool) {
         onEdit?(url, tool)
@@ -1827,7 +1868,7 @@ final class HistoryContainer: NSView {
 // MARK: - Main menu
 // Never visible (accessory app), but its key equivalents give the editor's text field and
 // the History search field Cut/Copy/Paste/Select All, and every window ⌘W. No Undo/Redo:
-// EditorCanvas.keyDown owns ⌘Z. No ⌘Q: quitting stays in the status menu.
+// EditorCanvas.keyDown owns ⌘Z and ⇧⌘Z. No ⌘Q: quitting stays in the status menu.
 
 func makeMainMenu() -> NSMenu {
     let main = NSMenu()
@@ -1873,6 +1914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let clipboard: CaptureClipboard
     private var editors: [URL: EditorController] = [:]
     private var isReflowing = false
+    private var shelfDisplay: CGDirectDisplayID?   // where the latest capture was taken
     // Recent Captures icons. Keyed on path + mtime so an editor save invalidates the entry.
     private var menuThumbs: [String: NSImage] = [:]
 
@@ -2128,7 +2170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        p.arguments = (interactive ? ["-i"] : ["-m"]) + [url.path]
+        p.arguments = (interactive ? ["-i"] : Displays.captureArguments(for: Displays.underPointer, active: Displays.active))
+            + [url.path]
         let scale = ShelfItem.previewScale
         p.terminationHandler = { [weak self] process in   // runs on a background thread
             let preview = NSImage(contentsOf: url).flatMap {
@@ -2175,6 +2218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showThumb(for url: URL, preview: NSImage? = nil) {
         // Being edited: its thumbnail is hidden, so bring the editor forward instead.
         if let editor = editors[url] { editor.show(); return }
+        shelfDisplay = Displays.underPointer
         if let existing = items.first(where: { $0.url == url }) {
             items.removeAll { $0 === existing }
             items.append(existing)
@@ -2190,6 +2234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         item.onSaved = { [weak self] in self?.history.fileChanged($0) }
         item.onEdit = { [weak self] url, tool in self?.openEditor(url: url, tool: tool) }
+        item.onTrash = { [weak self] in self?.trash($0) }
         item.onLayoutChanged = { [weak self] in self?.reflowShelf() }
         items.append(item)
         reflowShelf()
@@ -2203,7 +2248,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func reflowShelf() {
-        guard !isReflowing, let screen = NSScreen.main else { return }
+        guard !isReflowing,
+              let screen = NSScreen.screens.first(where: { Displays.id(of: $0) == shelfDisplay }) ?? NSScreen.main
+        else { return }
         isReflowing = true
         defer { isReflowing = false }
         for item in items { item.fit(to: screen.visibleFrame) }
@@ -2244,6 +2291,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item?.image = img
             }
         }
+    }
+
+    // Replaced in tests so they never touch the real Trash.
+    var moveToTrash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+
+    // The clipboard is left alone: capture, trash, paste still works.
+    private func trash(_ item: ShelfItem) {
+        do { try moveToTrash(item.url) }
+        catch {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert(error: error)
+            alert.messageText = "Screenshot could not be moved to the Trash"
+            alert.runModal()
+            return
+        }
+        item.close()
+        history.prune()   // its text goes too
     }
 
     // MARK: - Recent captures submenu (rebuilt each time the menu opens)

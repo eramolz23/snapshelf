@@ -9,24 +9,29 @@ Single Swift file, no dependencies, no Apple Developer account needed.
 ## Features
 
 - **Capture**: `⌃⌘2` area (press **Space** during selection for window capture),
-  `⌃⌘1` full screen, or use the menu bar icon
+  `⌃⌘1` full screen (the display under the pointer), or use the menu bar icon
 - **Pinned thumbnails** (max 220×165) stack bottom-left; the copy / OCR / crop / markup /
   link / ✕ controls appear over the top of the picture when you hover it (hover an icon for
   its name). They reflow after changes and fit on screen.
-  If the shelf fills up, older thumbnails remain available in Recent Captures and History.
+  If the shelf fills up, older thumbnails close; they stay in Recent Captures and History.
+  The shelf sits on the display you last captured from.
+- **Right-click** a thumbnail → **Move to Trash**
 - **Auto-copy** — every capture is on the clipboard immediately. Saving edits refreshes
   its clipboard image while that capture still owns the clipboard.
 - **Drag** a thumbnail into any window (Slack, Finder, mail…) to drop the PNG
 - **Click** a thumbnail → big centered editor: pen, highlighter, arrow, box, text,
   blur/pixelate, solid black redaction, crop — with per-stroke width (S/M/L), color picker,
-  and full undo (⌘Z). Each capture has one editor; dismissing thumbnails leaves edits open.
+  and full undo/redo (⌘Z / ⇧⌘Z). Each capture has one editor; dismissing thumbnails leaves edits open.
   **Return** is Done and **Esc** is Cancel; closing with unsaved edits (Cancel, ⌘W, Quit,
   Restart) asks before discarding them. In a text annotation, Return places the text and
   Esc drops it, without closing the editor, and ⌘X/⌘C/⌘V/⌘A work as usual.
-- **OCR** icon — on-device text recognition straight to the clipboard
+- **OCR** icon — on-device text recognition straight to the clipboard, instant once the
+  capture has been indexed for search
 - **Link** icon — click once to arm it, click again within 4 seconds to upload to
   [litterbox](https://litterbox.catbox.moe) and copy a share URL (public link, 72-hour
-  expiry — use **Redact**, then **Done**, for secrets; Blur is cosmetic pixelation)
+  expiry — use **Redact**, then **Done**, for secrets; Blur is cosmetic pixelation).
+  Closing the thumbnail cancels an upload in progress. If you copied something else
+  meanwhile, click the icon once more to copy the finished link
 - **History** window — searchable grid of every capture, including search by the
   *text inside* the screenshots (background OCR index)
 - Captures persist in `~/Pictures/SnapShelf/` (auto-cleaned after 60 days, checked at
@@ -36,7 +41,8 @@ Single Swift file, no dependencies, no Apple Developer account needed.
   Restart menu item.
 
 Edits save atomically. If rendering or writing fails, the editor stays open and shows
-the error. OCR search drops old text immediately after a save; older caches are rebuilt
+the error. If another app changed the file while it was open, Done asks whether to save a
+new capture or replace it. Saved edits keep the capture's color profile. OCR search drops old text immediately after a save; older caches are rebuilt
 once so they cannot keep text from a previous version of an image.
 
 ## Build & install
